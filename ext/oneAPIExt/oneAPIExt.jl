@@ -78,11 +78,13 @@ function (blkIter::BlockIndexerSwapped)()
     return (i, j)
 end
 
-# Work-group shape for an (m x n) 2D launch, where get_global_id(1) walks m.
+# x: 64 (multiple of subgroup sizes) along the stride-1 dim; y: the rest, up to n.
 @inline function _items_2d(maxThreads, m, n)
-    maxThreadsX = sqrt(maxThreads)
-    y_thr = clamp(floor(Int, (n / m) * maxThreadsX), 1, maxThreads)
-    x_thr = fld(maxThreads, y_thr)
+    x_thr = max(min(m, 64, maxThreads), 1)
+    y_thr = clamp(fld(maxThreads, x_thr), 1, max(n, 1))
+    if m > x_thr
+        x_thr = max(x_thr, min(prevpow(2, fld(maxThreads, y_thr)), prevpow(2, m)))
+    end
     return (x_thr, y_thr)
 end
 
