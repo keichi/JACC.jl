@@ -78,15 +78,27 @@ function (blkIter::BlockIndexerSwapped)()
     return (i, j)
 end
 
+# Work-group shape for an (m x n) 2D launch, where get_global_id(1) walks m.
+@inline function _items_2d(maxThreads, m, n)
+    maxThreadsX = sqrt(maxThreads)
+    y_thr = clamp(floor(Int, (n / m) * maxThreadsX), 1, maxThreads)
+    x_thr = fld(maxThreads, y_thr)
+    return (x_thr, y_thr)
+end
+
+# Swap axes only if the y group count would overflow (as in CUDA/AMDGPU).
+@inline function _needs_swap(N, y_thr)
+    props = oneAPI.compute_properties(oneAPI.device())
+    return cld(N, y_thr) > props.maxGroupCountY &&
+           props.maxGroupCountX >= props.maxGroupCountY
+end
+
 function _parallel_for(
         indexer::TI, f, (m, n), (M, N), x...; name = nothing) where {TI}
     kernel = _make_kernel(
         name, _parallel_for_oneapi_MN, indexer, (M, N), f, x...)
     maxThreads = div(oneAPI.launch_configuration(kernel), 2)
-    maxThreadsX = sqrt(maxThreads)
-    y_thr = clamp(floor(Int, (n / m) * maxThreadsX), 1, maxThreads)
-    x_thr = fld(maxThreads, y_thr)
-    items = (x_thr, y_thr)
+    items = _items_2d(maxThreads, m, n)
     groups = (cld(m, items[1]), cld(n, items[2]))
 
     kernel(indexer, (M, N), f, x...; items = items, groups = groups)
@@ -94,14 +106,19 @@ function _parallel_for(
 end
 
 function JACC.parallel_for(
-        f, ::oneAPITag, (M, N)::NTuple{2, Integer}, x...; kw...)
-    dev = oneAPI.device()
-    props = oneAPI.compute_properties(dev)
-    maxBlocks = (x = props.maxGroupCountX, y = props.maxGroupCountY)
-    if M < N && maxBlocks.x >= maxBlocks.y
-        _parallel_for(BlockIndexerSwapped(), f, (N, M), (M, N), x...; kw...)
+        f, ::oneAPITag, (M, N)::NTuple{2, Integer}, x...; name = nothing)
+    indexer = BlockIndexerBasic()
+    kernel = _make_kernel(
+        name, _parallel_for_oneapi_MN, indexer, (M, N), f, x...)
+    maxThreads = div(oneAPI.launch_configuration(kernel), 2)
+    items = _items_2d(maxThreads, M, N)
+    if _needs_swap(N, items[2])
+        _parallel_for(
+            BlockIndexerSwapped(), f, (N, M), (M, N), x...; name = name)
     else
-        _parallel_for(BlockIndexerBasic(), f, (M, N), (M, N), x...; kw...)
+        groups = (cld(M, items[1]), cld(N, items[2]))
+        kernel(indexer, (M, N), f, x...; items = items, groups = groups)
+        oneAPI.synchronize()
     end
 end
 
@@ -112,10 +129,7 @@ function _parallel_for(indexer::TI, f, spec::LaunchSpec{oneAPIBackend}, (m, n),
 
     if spec.threads == 0
         maxThreads = oneAPI.launch_configuration(kernel)
-        maxThreadsX = sqrt(maxThreads)
-        y_thr = clamp(floor(Int, (n / m) * maxThreadsX), 1, maxThreads)
-        x_thr = fld(maxThreads, y_thr)
-        spec.threads = (x_thr, y_thr)
+        spec.threads = _items_2d(maxThreads, m, n)
     end
 
     if spec.blocks == 0
@@ -130,15 +144,20 @@ function _parallel_for(indexer::TI, f, spec::LaunchSpec{oneAPIBackend}, (m, n),
 end
 
 function JACC.parallel_for(f, spec::LaunchSpec{oneAPIBackend},
-        (M, N)::NTuple{2, Integer}, x...; kw...)
-    dev = oneAPI.device()
-    props = oneAPI.compute_properties(dev)
-    maxBlocks = (x = props.maxGroupCountX, y = props.maxGroupCountY)
-    if M < N && maxBlocks.x >= maxBlocks.y
-        _parallel_for(
-            BlockIndexerSwapped(), f, spec, (N, M), (M, N), x...; kw...)
+        (M, N)::NTuple{2, Integer}, x...; name = nothing)
+    if spec.threads == 0
+        kernel = _make_kernel(name, _parallel_for_oneapi_MN,
+            BlockIndexerBasic(), (M, N), f, x...)
+        y_thr = _items_2d(oneAPI.launch_configuration(kernel), M, N)[2]
     else
-        _parallel_for(BlockIndexerBasic(), f, spec, (M, N), (M, N), x...; kw...)
+        y_thr = length(spec.threads) >= 2 ? spec.threads[2] : 1
+    end
+    if _needs_swap(N, y_thr)
+        _parallel_for(BlockIndexerSwapped(), f, spec,
+            (N, M), (M, N), x...; name = name)
+    else
+        _parallel_for(BlockIndexerBasic(), f, spec,
+            (M, N), (M, N), x...; name = name)
     end
 end
 
