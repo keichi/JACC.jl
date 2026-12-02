@@ -556,6 +556,62 @@ else
         JACC.parallel_for(N, scal_shared, x_shared, y, alpha)
         @test isapprox(JACC.to_host(x), JACC.to_host(x_shared); rtol = 1e-8)
     end
+
+    # Arrays larger than the old 512-element limit
+    @testset "shared size" begin
+        function copy_shared(i, x, out)
+            s = JACC.shared(x)
+            @inbounds out[i] = s[i]
+        end
+        function copy_shared(i, j, A, out)
+            s = JACC.shared(A)
+            @inbounds out[i, j] = s[i, j]
+        end
+
+        # 16 KiB per call: 2048 Float64 / 4096 Float32 elements
+        for (T, L) in ((Float64, 1024), (Float64, 2048), (Float32, 4096))
+            x_h = T.(1:L)
+            x = JACC.to_device(x_h)
+            out = JACC.zeros(T, L)
+            JACC.parallel_for(L, copy_shared, x, out)
+            @test JACC.to_host(out) == x_h
+            out = JACC.zeros(T, L)
+            JACC.parallel_for(
+                JACC.launch_spec(threads = 256), L, copy_shared, x, out)
+            @test JACC.to_host(out) == x_h
+        end
+
+        n = 40 # 1600 elements
+        A_h = Float64.(reshape(1:(n * n), n, n))
+        A = JACC.to_device(A_h)
+        out = JACC.zeros(Float64, n, n)
+        JACC.parallel_for((n, n), copy_shared, A, out)
+        @test JACC.to_host(out) == A_h
+        out = JACC.zeros(Float64, n, n)
+        JACC.parallel_for(
+            JACC.launch_spec(threads = (8, 8)), (n, n), copy_shared, A, out)
+        @test JACC.to_host(out) == A_h
+
+        # each JACC.shared call gets its own buffer
+        L = 200
+        a_h = Float64.(1:L)
+        b_h = Float64.(L:-1:1)
+        a = JACC.to_device(a_h)
+        b = JACC.to_device(b_h)
+        out = JACC.zeros(Float64, L)
+        JACC.parallel_for(L, a, b, out) do i, a, b, out
+            sa = JACC.shared(a)
+            sb = JACC.shared(b)
+            @inbounds out[i] = sa[i] + 1000 * sb[i]
+        end
+        @test JACC.to_host(out) == a_h .+ 1000 .* b_h
+
+        # arrays that do not fit throw instead of corrupting memory
+        L = 2049
+        x = JACC.ones(Float64, L)
+        out = JACC.zeros(Float64, L)
+        @test_throws Exception JACC.parallel_for(L, copy_shared, x, out)
+    end
 end
 
 @testset "JACC.BLAS" begin

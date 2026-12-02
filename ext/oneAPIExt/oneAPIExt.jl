@@ -473,12 +473,27 @@ function _reduce_kernel_oneapi_MN((M, N), op, red, init, ret)
     return nothing
 end
 
-function _make_shared_similar(x::oneDeviceArray{T, N, A}) where {T, N, A}
-    shmem_data = oneLocalArray(eltype(x), 512)
+# Fixed-size local buffer per JACC.shared call (oneAPI has no dynamic local memory).
+const SHARED_MEM_BYTES = 16 * 1024
+
+@inline _shared_capacity(::Type{T}) where {T} = max(
+    1, SHARED_MEM_BYTES ÷ Base.aligned_sizeof(T))
+
+@noinline function _throw_shared_too_large()
+    throw(ArgumentError("JACC.shared: array is larger than the oneAPI local \
+                         memory buffer (SHARED_MEM_BYTES = 16 KiB per call)"))
+end
+
+# Inlined so that each JACC.shared call gets its own buffer.
+@inline function _make_shared_similar(
+        x::oneDeviceArray{T, N, A}) where {T, N, A}
+    capacity = _shared_capacity(T)
+    length(x) <= capacity || _throw_shared_too_large()
+    shmem_data = oneLocalArray(T, capacity)
     return Base.ReshapedArray(shmem_data, size(x), ())
 end
 
-function JACC.shared(::oneAPITag, x::AbstractVector)
+@inline function JACC.shared(::oneAPITag, x::AbstractVector)
     len = length(x)
     shmem = _make_shared_similar(x)
     # 1D kernel or 2D kernel at y == 1 (to avoid concurrent writes)
@@ -491,7 +506,7 @@ function JACC.shared(::oneAPITag, x::AbstractVector)
     return shmem
 end
 
-function JACC.shared(::oneAPITag, x::AbstractMatrix)
+@inline function JACC.shared(::oneAPITag, x::AbstractMatrix)
     len = length(x)
     shmem = _make_shared_similar(x)
     num_threads = get_local_size(1) * get_local_size(2)
