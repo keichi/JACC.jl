@@ -324,9 +324,15 @@ mutable struct CUDAReduceWorkspace{T, TP <: JACC.WkProp} <: JACC.ReduceWorkspace
     ret::CUDA.CuArray{T}
 end
 
+# One allocation holds the per-block partials and, last, the result. The grid
+# reduce always writes the result, so it needs no initial value.
+function _workspace_buffers(::Type{T}, blocks) where {T}
+    buf = CUDA.CuArray{T}(undef, blocks + 1)
+    return view(buf, 1:blocks), view(buf, (blocks + 1):(blocks + 1))
+end
+
 function JACC.reduce_workspace(::CUDATag, init::T) where {T}
-    CUDAReduceWorkspace{T, JACC.Managed}(
-        CUDA.CuArray{T}(undef, 0), CUDA.CuArray([init]))
+    CUDAReduceWorkspace{T, JACC.Managed}(_workspace_buffers(T, 0)...)
 end
 
 function JACC.reduce_workspace(::CUDATag, tmp::CUDA.CuArray{T},
@@ -339,8 +345,8 @@ end
 # here — the reduce is a pure sequence of async kernel launches on the stream.
 @inline function _init!(
         wk::CUDAReduceWorkspace{T, JACC.Managed}, blocks, init) where {T}
-    if length(wk.tmp) != prod(blocks)
-        wk.tmp = CUDA.CuArray{typeof(init)}(undef, blocks)
+    if length(wk.tmp) != blocks
+        wk.tmp, wk.ret = _workspace_buffers(T, blocks)
     end
     return nothing
 end
