@@ -405,68 +405,44 @@ function JACC.parallel_reduce(f, ::CUDATag, N::Integer, x...; op, init,
     return JACC.get_result(reducer)
 end
 
-function JACC._parallel_reduce!(reducer::JACC.ParallelReduce{CUDABackend},
-        (M, N)::NTuple{2, Integer}, f, x...; name = nothing)
-    init = reducer.init
-    op = reducer.op
-    numThreads = 16
-    Mthreads = numThreads
-    Nthreads = numThreads
-    threads = (Mthreads, Nthreads)
-    Mblocks = cld(M, threads[1])
-    Nblocks = cld(N, threads[2])
-    blocks = (Mblocks, Nblocks)
-    shmem_size = 16 * 16 * sizeof(init)
+# 2D runs on the 1D path: the flat index walks (tm, tn) tiles, as Kokkos'
+# MDRange does, so reads stay local whichever index walks memory.
+struct ReduceTile2D{T} end
 
-    wk = reducer.workspace
-    _init!(wk, blocks, init)
-
-    kargs1 = _kernel_args((M, N), op, wk.tmp, init, f, x...)
-    kernel1 = _make_kernel(_parallel_reduce_cuda_MN, kargs1,
-        _make_kname(name, "block_reduce"))
-    kernel1(kargs1...; threads = threads, blocks = blocks, shmem = shmem_size,
-        stream = reducer.stream)
-
-    kargs2 = _kernel_args(blocks, op, wk.tmp, init, wk.ret)
-    kernel2 = _make_kernel(_reduce_kernel_cuda_MN, kargs2,
-        _make_kname(name, "grid_reduce"))
-    kernel2(kargs2...; threads = threads, blocks = (1, 1), shmem = shmem_size,
-        stream = reducer.stream)
-
-    if reducer.sync
-        CUDA.synchronize(reducer.stream)
-    end
-
-    return nothing
+@inline function (::ReduceTile2D{T})(k, (M, N), (sm, sn), tilesM, init,
+        f, x...)::T where {T}
+    # tile sides are powers of two, so only the tile column needs a divide
+    t, l = (k - 1) >> (sm + sn), (k - 1) & ((1 << (sm + sn)) - 1)
+    tj, ti = divrem(t, tilesM)
+    i = (ti << sm) + (l & ((1 << sm) - 1)) + 1
+    j = (tj << sn) + (l >> sm) + 1
+    return (i <= M && j <= N) ? f(i, j, x...) : init  # `::T` converts
 end
 
-function JACC.parallel_reduce(
-        f, ::CUDATag, (M, N)::NTuple{2, Integer},
+# 16×16 tile (beat 64×4, 32×8, 8×32 on a[i, j] and a[j, i] together), shrunk
+# to the extents so a thin array does not run idle threads.
+# Returns log2 of the tile sides, the tile count along M and the padded length.
+function _tile2d(M, N)
+    tm = min(16, nextpow(2, M))
+    tn = min(256 ÷ tm, nextpow(2, N))
+    tilesM = cld(M, tm)
+    return (trailing_zeros(tm), trailing_zeros(tn)),
+        Base.MultiplicativeInverses.SignedMultiplicativeInverse(tilesM),
+        tilesM * cld(N, tn) * tm * tn
+end
+
+function JACC._parallel_reduce!(reducer::JACC.ParallelReduce{CUDABackend},
+        dims::NTuple{2, Integer}, f, x...; name = nothing)
+    tile, tilesM, len = _tile2d(dims...)
+    JACC._parallel_reduce!(reducer, len, ReduceTile2D{typeof(reducer.init)}(),
+        dims, tile, tilesM, reducer.init, f, x...; name = name)
+end
+
+function JACC.parallel_reduce(f, ::CUDATag, dims::NTuple{2, Integer},
         x...; op, init, name = nothing)
-    numThreads = 16
-    Mthreads = numThreads
-    Nthreads = numThreads
-    threads = (Mthreads, Nthreads)
-    Mblocks = cld(M, Mthreads)
-    Nblocks = cld(N, Nthreads)
-    blocks = (Mblocks, Nblocks)
-    shmem_size = 16 * 16 * sizeof(init)
-    # no fill! — `init` is seeded inside the kernels; every block writes its slot
-    ret = CUDA.CuArray{typeof(init)}(undef, (Mblocks, Nblocks))
-    rret = CUDA.CuArray([init])
-
-    kargs1 = _kernel_args((M, N), op, ret, init, f, x...)
-    kernel1 = _make_kernel(_parallel_reduce_cuda_MN, kargs1,
-        _make_kname(name, "block_reduce"))
-    kernel1(kargs1...; threads = threads, blocks = blocks, shmem = shmem_size)
-
-    kargs2 = _kernel_args((Mblocks, Nblocks), op, ret, init, rret)
-    kernel2 = _make_kernel(_reduce_kernel_cuda_MN, kargs2,
-        _make_kname(name, "grid_reduce"))
-    kernel2(kargs2...; threads = threads, blocks = (1, 1), shmem = shmem_size)
-
-    CUDA.synchronize()
-    return Base.Array(rret)[]
+    tile, tilesM, len = _tile2d(dims...)
+    JACC.parallel_reduce(ReduceTile2D{typeof(init)}(), CUDABackend, len,
+        dims, tile, tilesM, init, f, x...; op = op, init = init, name = name)
 end
 
 @inline function JACC.parallel_reduce(f, ::CUDATag,
@@ -569,69 +545,6 @@ function _reduce_kernel_cuda(N, op, red, init, ret)
 
     if i == 1
         @inbounds ret[1] = shared_mem[1]
-    end
-    return nothing
-end
-
-function _parallel_reduce_cuda_MN((M, N), op, ret, init, f, x...)
-    shared_mem = CuDynamicSharedArray(eltype(ret), (16, 16))
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    j = (blockIdx().y - 1) * blockDim().y + threadIdx().y
-    ti = threadIdx().x
-    tj = threadIdx().y
-    bi = blockIdx().x
-    bj = blockIdx().y
-
-    @inbounds shared_mem[ti, tj] = init
-
-    if (i <= M && j <= N)
-        tmp = @inline f(i, j, x...)
-        @inbounds shared_mem[ti, tj] = tmp
-    end
-
-    for n in (8, 4, 2, 1)
-        sync_threads()
-        if (ti <= n && tj <= n)
-            @inbounds shared_mem[ti, tj] = op(
-                shared_mem[ti, tj], shared_mem[ti + n, tj + n])
-            @inbounds shared_mem[ti, tj] = op(
-                shared_mem[ti, tj], shared_mem[ti, tj + n])
-            @inbounds shared_mem[ti, tj] = op(
-                shared_mem[ti, tj], shared_mem[ti + n, tj])
-        end
-    end
-
-    if (ti == 1 && tj == 1)
-        @inbounds ret[bi, bj] = shared_mem[ti, tj]
-    end
-    return nothing
-end
-
-function _reduce_kernel_cuda_MN((M, N), op, red, init, ret)
-    shared_mem = CuDynamicSharedArray(eltype(ret), (16, 16))
-    i = threadIdx().x
-    j = threadIdx().y
-
-    tmp = init
-    for ci in CartesianIndices((i:16:M, j:16:N))
-        tmp = op(tmp, @inbounds red[ci])
-    end
-    @inbounds shared_mem[i, j] = tmp
-
-    for n in (8, 4, 2, 1)
-        sync_threads()
-        if i <= n && j <= n
-            @inbounds shared_mem[i, j] = op(
-                shared_mem[i, j], shared_mem[i + n, j + n])
-            @inbounds shared_mem[i, j] = op(
-                shared_mem[i, j], shared_mem[i, j + n])
-            @inbounds shared_mem[i, j] = op(
-                shared_mem[i, j], shared_mem[i + n, j])
-        end
-    end
-
-    if (i == 1 && j == 1)
-        @inbounds ret[1] = shared_mem[i, j]
     end
     return nothing
 end
