@@ -464,7 +464,7 @@ function _parallel_for_metal(N, f, x...)
     if i > N
         return nothing
     end
-    f(i, x...)
+    @inline f(i, x...)
     return nothing
 end
 
@@ -474,7 +474,7 @@ function _parallel_for_metal_MN(M, N, f, x...)
     if i > M || j > N
         return nothing
     end
-    f(i, j, x...)
+    @inline f(i, j, x...)
     return nothing
 end
 
@@ -485,7 +485,7 @@ function _parallel_for_metal_LMN(L, M, N, f, x...)
     if i > L || j > M || k > N
         return nothing
     end
-    f(i, j, k, x...)
+    @inline f(i, j, k, x...)
     return nothing
 end
 # COV_EXCL_STOP
