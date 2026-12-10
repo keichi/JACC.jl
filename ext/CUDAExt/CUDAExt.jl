@@ -122,7 +122,7 @@ abstract type BlockIndexer2D end
 struct BlockIndexerBasic <: BlockIndexer2D end
 
 # COV_EXCL_START
-function (blkIter::BlockIndexerBasic)()
+@inline function (blkIter::BlockIndexerBasic)()
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     j = (blockIdx().y - 1) * blockDim().y + threadIdx().y
     return (i, j)
@@ -132,7 +132,7 @@ end
 struct BlockIndexerSwapped <: BlockIndexer2D end
 
 # COV_EXCL_START
-function (blkIter::BlockIndexerSwapped)()
+@inline function (blkIter::BlockIndexerSwapped)()
     j = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i = (blockIdx().y - 1) * blockDim().y + threadIdx().y
     return (i, j)
